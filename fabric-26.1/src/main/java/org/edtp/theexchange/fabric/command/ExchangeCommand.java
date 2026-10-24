@@ -13,6 +13,7 @@ import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permissions;
+import net.minecraft.world.level.GameType;
 import org.edtp.theexchange.TheExchangeCore;
 import org.edtp.theexchange.api.ExchangeAPI;
 import org.edtp.theexchange.fabric.container.ExchangeMenu;
@@ -30,6 +31,11 @@ public class ExchangeCommand {
     private static final Logger LOGGER = LogUtils.getLogger();
 
     private static TheExchangeCore getCore(CommandContext<CommandSourceStack> ctx) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null || player.gameMode.getGameModeForPlayer() != GameType.SURVIVAL) {
+            ctx.getSource().sendFailure(Component.literal("[Exchange] 该命令仅限生存模式玩家使用"));
+            return null;
+        }
         TheExchangeCore core = TheExchangeCore.getInstance();
         if (core == null || !core.isInitialized()) {
             ctx.getSource().sendFailure(Component.literal("[Exchange] Mod 尚未初始化，请等待服务器完全启动后再试"));
