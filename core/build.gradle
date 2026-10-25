@@ -34,6 +34,12 @@ tasks.withType(JavaCompile).configureEach {
 }
 
 test {
+    if (project.hasProperty('benchPersistent')) {
+        systemProperty 'exchange.bench.persistent', project.property('benchPersistent')
+    }
+    if (project.hasProperty('benchOutput')) {
+        systemProperty 'exchange.bench.output', project.property('benchOutput')
+    }
     if (project.hasProperty('benchOperations')) {
         systemProperty 'exchange.bench.operations', project.property('benchOperations')
     }

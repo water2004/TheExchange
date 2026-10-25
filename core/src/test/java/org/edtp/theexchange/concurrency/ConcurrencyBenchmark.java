@@ -32,7 +32,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * measured transaction traverses Connection writers/readers, frame encoding/decoding,
  * MutationTransactionCoordinator, the authoritative inventory and RESULT -> SETTLED -> CLOSED.
  * Diagnostic frame histories and per-transaction fixture maps are disabled on this benchmark
- * path so the harness does not dominate the protocol being measured.
+ * path so the harness does not dominate the protocol being measured. SQLite recovery/vault
+ * are enabled by default; the inventory fixture still uses an in-memory LocalInventoryCache,
+ * not the full game or the LocalInventoryCacheManager snapshot writer.
  */
 class ConcurrencyBenchmark {
     private static final int SLOTS = 54;
@@ -52,7 +54,7 @@ class ConcurrencyBenchmark {
         int operations = positiveInteger("exchange.bench.operations", DEFAULT_OPERATIONS);
         int[] concurrencyLevels = concurrencyLevels();
         Path projectRoot = findProjectRoot();
-        Path csvFile = projectRoot.resolve("bench_data.csv");
+        Path csvFile = projectRoot.resolve(System.getProperty("exchange.bench.output", "bench_data.csv"));
         Path fixtureRoot = Files.createTempDirectory("exchange-network-bench-");
         List<String> lines = new ArrayList<>();
         lines.add("scenario,authority_threads,in_flight,ops,elapsedMs,rate_s,successRate,"
@@ -60,7 +62,9 @@ class ConcurrencyBenchmark {
         System.out.println("[bench] mode=real-loopback-tls-saturation cores="
                 + availableProcessors + " authority_threads=" + authorityThreads
                 + " operations=" + operations + " concurrency="
-                + Arrays.toString(concurrencyLevels) + " csv=" + csvFile);
+                + Arrays.toString(concurrencyLevels)
+                + " recovery_sqlite=" + System.getProperty("exchange.bench.persistent", "true")
+                + " csv=" + csvFile);
 
         try {
             for (int inFlight : concurrencyLevels) {
@@ -92,7 +96,9 @@ class ConcurrencyBenchmark {
     private void runScenario(String name, int authorityThreads, int inFlight, int operations,
                              Path fixtureRoot, List<String> lines, Scenario scenario) throws Exception {
         try (LoopbackMutationTestCluster cluster = new LoopbackMutationTestCluster(
-                fixtureRoot, PROBE_MILLIS, false, authorityThreads, false)) {
+                fixtureRoot, PROBE_MILLIS,
+                Boolean.parseBoolean(System.getProperty("exchange.bench.persistent", "true")),
+                authorityThreads, false)) {
             int warmupConcurrency = Math.min(inFlight, 128);
             RequestFactory warmup = partitionedRequests(cluster, warmupConcurrency,
                     "warmup-" + name + '-' + inFlight);

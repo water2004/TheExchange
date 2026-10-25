@@ -195,6 +195,8 @@ fabric-26.2/                  Minecraft 26.2 适配层（Java 25）
 
 基准测试在 `127.0.0.1` 上启动两个真实 Exchange 节点并建立一条持久 TLS 1.3/TCP 连接。测试数据由 core 测试夹具生成，不依赖 Fabric 或 Minecraft；网络、协议和事务协调器使用生产实现。
 
+默认开启真实 SQLite recovery/vault，可用 `-PbenchPersistent=false` 单独测量无恢复存储路径。权威库存夹具仍直接使用内存 `LocalInventoryCache`，不包含 `LocalInventoryCacheManager` 的快照写盘、游戏主线程和完整业务服务开销；因此结果是协议链路吞吐，不是 Minecraft 生产服 TPS。`-PbenchOutput=路径` 可另存 CSV。
+
 ```
 并发 caller
     → Connection 写线程
@@ -220,7 +222,7 @@ fabric-26.2/                  Minecraft 26.2 适配层（Java 25）
 
 ### 结果
 
-下表是一次开启 JFR 的默认规模实跑。吞吐按所有事务完成 `RESULT → SETTLED → CLOSED` 计算；P99 是独立玩家仓库收到 RESULT 的尾延迟。
+下表是历史版本关闭恢复持久化、开启 JFR 的默认规模实跑，不代表当前默认配置。吞吐按所有事务完成 `RESULT → SETTLED → CLOSED` 计算；P99 是独立玩家仓库收到 RESULT 的尾延迟。
 
 ![](bench_report.png)
 

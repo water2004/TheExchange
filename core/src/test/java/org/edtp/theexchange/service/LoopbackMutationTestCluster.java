@@ -64,6 +64,7 @@ public final class LoopbackMutationTestCluster implements AutoCloseable {
     private final TestInventory inventoryA;
     private final TestInventory inventoryB;
     private final boolean recordDiagnostics;
+    private final java.util.function.Function<Path, DatabaseManager> databaseFactory;
 
     public LoopbackMutationTestCluster(Path root, long probeMillis) throws Exception {
         this(root, probeMillis, false, 8);
@@ -80,10 +81,18 @@ public final class LoopbackMutationTestCluster implements AutoCloseable {
 
     public LoopbackMutationTestCluster(Path root, long probeMillis, boolean persistent,
                                        int inventoryThreads, boolean recordDiagnostics) throws Exception {
+        this(root, probeMillis, persistent, inventoryThreads, recordDiagnostics,
+                path -> new DatabaseManager(path.toString()));
+    }
+
+    LoopbackMutationTestCluster(Path root, long probeMillis, boolean persistent,
+                               int inventoryThreads, boolean recordDiagnostics,
+                               java.util.function.Function<Path, DatabaseManager> databaseFactory) throws Exception {
         Objects.requireNonNull(root, "root");
         this.probeMillis = Math.max(100L, probeMillis);
         this.persistent = persistent;
         this.recordDiagnostics = recordDiagnostics;
+        this.databaseFactory = databaseFactory;
         int threads = Math.max(1, inventoryThreads);
         this.inventoryA = new TestInventory(threads, recordDiagnostics);
         this.inventoryB = new TestInventory(threads, recordDiagnostics);
@@ -324,7 +333,7 @@ public final class LoopbackMutationTestCluster implements AutoCloseable {
 
     private Node newNode(String name, String password, int port, TestInventory inventory) {
         return new Node(name, password, port, identityRoot.resolve(name), dataRoot.resolve(name),
-                probeMillis, inventory, persistent, recordDiagnostics);
+                probeMillis, inventory, persistent, recordDiagnostics, databaseFactory);
     }
 
     private void updateNodeBRemote() {
@@ -344,7 +353,7 @@ public final class LoopbackMutationTestCluster implements AutoCloseable {
 
         private Node(String name, String password, int port, Path identityRoot, Path dataRoot,
                      long probeMillis, TestInventory inventory, boolean persistent,
-                     boolean recordDiagnostics) {
+                     boolean recordDiagnostics, java.util.function.Function<Path, DatabaseManager> databaseFactory) {
             this.inventory = inventory;
             this.faults = new FrameFaults(recordDiagnostics);
             try {
@@ -357,7 +366,7 @@ public final class LoopbackMutationTestCluster implements AutoCloseable {
                     new PinnedPeerKeyStore(identityRoot.resolve("known-peers.properties")),
                     name, KEYSTORE_PASSWORD, "loopback-test");
             if (persistent) {
-                database = new DatabaseManager(dataRoot.resolve("exchange.db").toString());
+                database = databaseFactory.apply(dataRoot.resolve("exchange.db"));
                 database.initialize();
                 journal = new MutationRecoveryJournal(database);
                 vault = new SettlementVault(database);

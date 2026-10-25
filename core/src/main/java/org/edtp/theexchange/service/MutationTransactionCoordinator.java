@@ -14,6 +14,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -66,8 +67,8 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
         private volatile OutboundState state = OutboundState.PENDING;
         private volatile MutationResultMessage result;
         private volatile boolean journaled;
-        private volatile String persistedState;
-        private volatile String persistedResultHash;
+        private String checkpointState;
+        private String checkpointResultHash;
 
         private OutboundTransaction(MutationExecute request) {
             this.request = request;
@@ -79,8 +80,8 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
         private final CompletableFuture<MutationResultMessage> result = new CompletableFuture<>();
         private final AtomicBoolean started = new AtomicBoolean();
         private volatile boolean journaled;
-        private volatile String persistedState;
-        private volatile String persistedResultHash;
+        private String checkpointState;
+        private String checkpointResultHash;
 
         private InboundTransaction(MutationExecute request) {
             this.request = request;
@@ -96,6 +97,13 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
     });
     private final Consumer<String> logger;
     private final MutationRecoveryJournal journal;
+    // Submission is ordered under each transaction's monitor. The worker never holds
+    // that monitor during I/O, so a slow disk cannot block settlement or TCP readers.
+    private final ExecutorService journalWriter = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "exchange-recovery-writer");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final SettlementVault settlementVault;
     private volatile NetworkManager networkManager;
     private volatile long requestTimeoutMs;
@@ -141,8 +149,12 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
         send(connection, FrameType.MUTATION_EXECUTE, request)
                 .whenComplete((ignored, error) -> {
                     if (error != null) {
-                        transaction.state = OutboundState.RECOVERING;
-                        persistOutbound(key, transaction);
+                        synchronized (transaction) {
+                            if (transaction.state == OutboundState.PENDING) {
+                                transaction.state = OutboundState.RECOVERING;
+                                persistOutbound(key, transaction);
+                            }
+                        }
                         log("Mutation write became ambiguous " + key + ": " + error.getMessage());
                     }
                     scheduleProbe(key, transaction);
@@ -194,9 +206,9 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
             persistOutbound(entry.getKey(), entry.getValue());
         }
         for (var entry : inbound.entrySet()) {
-            MutationResultMessage result = entry.getValue().result.getNow(null);
-            persistInbound(entry.getKey(), entry.getValue(), result);
+            persistInbound(entry.getKey(), entry.getValue());
         }
+        CompletableFuture.runAsync(() -> {}, journalWriter).join();
     }
 
     public void refreshAccess(String peerId, org.edtp.theexchange.model.InventoryAccess access) {
@@ -211,8 +223,10 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
                         && !Objects.equals(previous.resolvedScope(), access.resolvedScope()))) {
                 continue;
             }
-            request.setAccess(access);
-            persistOutbound(entry.getKey(), entry.getValue());
+            synchronized (entry.getValue()) {
+                request.setAccess(access);
+                persistOutbound(entry.getKey(), entry.getValue());
+            }
             sendQuery(entry.getKey(), entry.getValue());
         }
     }
@@ -242,29 +256,33 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
             return;
         }
         if (draining) {
-            selected.result.complete(failureResult(request, "SHUTTING_DOWN", requestScope(request)));
+            completeInbound(key, selected, failureResult(request, "SHUTTING_DOWN", requestScope(request)));
             return;
         }
         try {
             CompletableFuture<MutationResultMessage> execution = executor.execute(peerId, request);
             if (execution == null) {
-                selected.result.complete(failureResult(request, "INTERNAL_ERROR", requestScope(request)));
+                completeInbound(key, selected, failureResult(request, "INTERNAL_ERROR", requestScope(request)));
                 return;
             }
             execution.whenComplete((result, error) -> {
                 if (error != null || result == null || !validResultFor(request, result)) {
                     log("Mutation execution failed " + key + ": "
                             + (error != null ? error.getMessage() : "invalid result"));
-                    selected.result.complete(failureResult(request, "INTERNAL_ERROR", requestScope(request)));
+                    completeInbound(key, selected, failureResult(request, "INTERNAL_ERROR", requestScope(request)));
                 } else {
-                    selected.result.complete(result);
-                }
-                if (selected.journaled) {
-                    persistInbound(key, selected, selected.result.getNow(null));
+                    completeInbound(key, selected, result);
                 }
             });
         } catch (RuntimeException error) {
-            selected.result.complete(failureResult(request, "INTERNAL_ERROR", requestScope(request)));
+            completeInbound(key, selected, failureResult(request, "INTERNAL_ERROR", requestScope(request)));
+        }
+    }
+
+    private void completeInbound(TransactionKey key, InboundTransaction transaction, MutationResultMessage result) {
+        transaction.result.complete(result);
+        synchronized (transaction) {
+            if (transaction.journaled) persistInbound(key, transaction);
         }
     }
 
@@ -284,7 +302,7 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
                             TransactionStatus.State.CONFLICT, null));
             return;
         }
-        persistInbound(key, transaction, transaction.result.getNow(null));
+        persistInbound(key, transaction);
         MutationResultMessage result = transaction.result.getNow(null);
         if (result == null && !transaction.started.get()) {
             send(connection, FrameType.TRANSACTION_STATUS,
@@ -313,29 +331,31 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
             log("Rejected mismatched mutation result " + key);
             return;
         }
-        MutationResultMessage existingResult = transaction.result;
-        if (existingResult != null) {
-            if (!Objects.equals(existingResult.getResultHash(), result.getResultHash())) {
+        boolean firstResult;
+        synchronized (transaction) {
+            if (outbound.get(key) != transaction) return;
+            MutationResultMessage existingResult = transaction.result;
+            firstResult = existingResult == null;
+            if (!firstResult && !Objects.equals(existingResult.getResultHash(), result.getResultHash())) {
                 log("Rejected conflicting outcomes for " + key);
-            } else if (transaction.state == OutboundState.SETTLED_WAIT_CLOSE) {
-                sendSettled(key, transaction);
-            } else {
-                scheduleProbe(key, transaction);
+                return;
             }
-            return;
+            if (firstResult) {
+                transaction.result = result;
+                transaction.state = OutboundState.DECIDED;
+                cancelProbe(transaction);
+                if (transaction.journaled) persistOutbound(key, transaction);
+            }
         }
-        if (transaction.state == OutboundState.SETTLED_WAIT_CLOSE) {
+        // Platform continuations may run inline. Never invoke them under the transaction lock.
+        if (firstResult) {
+            transaction.receipt.complete(new Receipt(result, () -> settle(key, transaction)));
+            scheduleProbe(key, transaction);
+        } else if (transaction.state == OutboundState.SETTLED_WAIT_CLOSE) {
             sendSettled(key, transaction);
-            return;
+        } else {
+            scheduleProbe(key, transaction);
         }
-        transaction.result = result;
-        transaction.state = OutboundState.DECIDED;
-        cancelProbe(transaction);
-        if (transaction.journaled) {
-            persistOutbound(key, transaction);
-        }
-        transaction.receipt.complete(new Receipt(result, () -> settle(key, transaction)));
-        scheduleProbe(key, transaction);
     }
 
     private void handleStatus(String peerId, TransactionStatus status) {
@@ -352,9 +372,17 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
         } else if (status.getState() == TransactionStatus.State.DECIDED) {
             handleResult(peerId, status.getResult());
         } else if (status.getState() == TransactionStatus.State.UNKNOWN) {
-            if (transaction.state == OutboundState.SETTLED_WAIT_CLOSE) {
-                closeOutbound(key, transaction);
-            } else {
+            synchronized (transaction) {
+                if (outbound.get(key) != transaction) return;
+                if (transaction.state == OutboundState.SETTLED_WAIT_CLOSE) {
+                    closeOutbound(key, transaction);
+                    return;
+                }
+                // A late UNKNOWN must not downgrade an outcome already delivered to the platform.
+                if (transaction.result != null) {
+                    scheduleProbe(key, transaction);
+                    return;
+                }
                 transaction.state = OutboundState.RECOVERING;
                 if (transaction.request.getAccess().isPlayer()
                         && !transaction.request.getAccess().hasToken()) {
@@ -363,9 +391,9 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
                     scheduleProbe(key, transaction);
                     return;
                 }
-                sendCurrent(peerId, FrameType.MUTATION_RECOVER, transaction.request)
-                        .whenComplete((ignored, error) -> scheduleProbe(key, transaction));
             }
+            sendCurrent(peerId, FrameType.MUTATION_RECOVER, transaction.request)
+                    .whenComplete((ignored, error) -> scheduleProbe(key, transaction));
         } else {
             scheduleProbe(key, transaction);
         }
@@ -376,13 +404,16 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
         TransactionKey key = new TransactionKey(peerId, settled.transactionId());
         InboundTransaction transaction = inbound.get(key);
         if (transaction != null) {
-            MutationResultMessage result = transaction.result.getNow(null);
-            if (result == null || !Objects.equals(result.getResultHash(), settled.resultHash())) {
-                return;
+            synchronized (transaction) {
+                MutationResultMessage result = transaction.result.getNow(null);
+                if (result == null || !Objects.equals(result.getResultHash(), settled.resultHash())) {
+                    return;
+                }
+                if (inbound.remove(key, transaction) && transaction.journaled) {
+                    deleteJournal(MutationRecoveryJournal.Direction.INBOUND, key);
+                }
             }
-            inbound.remove(key, transaction);
         }
-        deleteJournal(MutationRecoveryJournal.Direction.INBOUND, key);
         // Repeated settlement after deletion is safe: the sender proves it already applied the result.
         send(connection, FrameType.TRANSACTION_CLOSED,
                 new TransactionClosed(settled.transactionId(), settled.resultHash()));
@@ -400,10 +431,10 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
     }
 
     private void settle(TransactionKey key, OutboundTransaction transaction) {
-        if (outbound.get(key) != transaction || transaction.result == null) return;
-        transaction.state = OutboundState.SETTLED_WAIT_CLOSE;
-        if (transaction.journaled) {
-            persistOutbound(key, transaction);
+        synchronized (transaction) {
+            if (outbound.get(key) != transaction || transaction.result == null) return;
+            transaction.state = OutboundState.SETTLED_WAIT_CLOSE;
+            if (transaction.journaled) persistOutbound(key, transaction);
         }
         sendSettled(key, transaction);
     }
@@ -423,20 +454,20 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
     }
 
     private void scheduleProbe(TransactionKey key, OutboundTransaction transaction) {
-        if (outbound.get(key) != transaction) return;
-        ScheduledFuture<?> next = scheduler.schedule(() -> {
-            if (outbound.get(key) != transaction) return;
-            transaction.state = transaction.state == OutboundState.PENDING
-                    ? OutboundState.RECOVERING : transaction.state;
-            persistOutbound(key, transaction);
-            if (transaction.state == OutboundState.SETTLED_WAIT_CLOSE) {
-                sendSettled(key, transaction);
-            } else {
-                sendQuery(key, transaction);
-            }
-        }, requestTimeoutMs, TimeUnit.MILLISECONDS);
-        ScheduledFuture<?> previous = transaction.probe.getAndSet(next);
-        if (previous != null) previous.cancel(false);
+        synchronized (transaction) {
+            if (outbound.get(key) != transaction || scheduler.isShutdown()) return;
+            ScheduledFuture<?> next = scheduler.schedule(() -> {
+                synchronized (transaction) {
+                    if (outbound.get(key) != transaction) return;
+                    if (transaction.state == OutboundState.PENDING) transaction.state = OutboundState.RECOVERING;
+                    persistOutbound(key, transaction);
+                }
+                if (transaction.state == OutboundState.SETTLED_WAIT_CLOSE) sendSettled(key, transaction);
+                else sendQuery(key, transaction);
+            }, requestTimeoutMs, TimeUnit.MILLISECONDS);
+            ScheduledFuture<?> previous = transaction.probe.getAndSet(next);
+            if (previous != null) previous.cancel(false);
+        }
     }
 
     private void cancelProbe(OutboundTransaction transaction) {
@@ -445,9 +476,11 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
     }
 
     private void closeOutbound(TransactionKey key, OutboundTransaction transaction) {
-        if (outbound.remove(key, transaction)) {
-            cancelProbe(transaction);
-            deleteJournal(MutationRecoveryJournal.Direction.OUTBOUND, key);
+        synchronized (transaction) {
+            if (outbound.remove(key, transaction)) {
+                cancelProbe(transaction);
+                if (transaction.journaled) deleteJournal(MutationRecoveryJournal.Direction.OUTBOUND, key);
+            }
         }
     }
 
@@ -529,8 +562,8 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
             if (entry.direction() == MutationRecoveryJournal.Direction.INBOUND) {
                 InboundTransaction transaction = new InboundTransaction(entry.request());
                 transaction.journaled = true;
-                transaction.persistedState = entry.state();
-                transaction.persistedResultHash = entry.result() != null
+                transaction.checkpointState = entry.state();
+                transaction.checkpointResultHash = entry.result() != null
                         ? entry.result().getResultHash() : null;
                 if (entry.result() != null) {
                     transaction.started.set(true);
@@ -541,8 +574,8 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
             }
             OutboundTransaction transaction = new OutboundTransaction(entry.request());
             transaction.journaled = true;
-            transaction.persistedState = entry.state();
-            transaction.persistedResultHash = entry.result() != null ? entry.result().getResultHash() : null;
+            transaction.checkpointState = entry.state();
+            transaction.checkpointResultHash = entry.result() != null ? entry.result().getResultHash() : null;
             transaction.result = entry.result();
             transaction.state = parseOutboundState(entry.state(), entry.result());
             outbound.putIfAbsent(key, transaction);
@@ -584,56 +617,69 @@ public final class MutationTransactionCoordinator implements AutoCloseable {
     }
 
     private void persistOutbound(TransactionKey key, OutboundTransaction transaction) {
-        if (journal == null || outbound.get(key) != transaction) return;
-        String state = transaction.state.name();
-        String resultHash = transaction.result != null ? transaction.result.getResultHash() : null;
-        if (transaction.journaled && Objects.equals(state, transaction.persistedState)
-                && Objects.equals(resultHash, transaction.persistedResultHash)) {
-            return;
-        }
-        try {
-            journal.upsert(MutationRecoveryJournal.Direction.OUTBOUND, key.peerId(),
-                    state, transaction.request, transaction.result);
+        if (journal == null) return;
+        synchronized (transaction) {
+            if (outbound.get(key) != transaction) return;
+            String state = transaction.state.name();
+            MutationResultMessage result = transaction.result;
+            String resultHash = result != null ? result.getResultHash() : null;
+            if (transaction.journaled && Objects.equals(state, transaction.checkpointState)
+                    && Objects.equals(resultHash, transaction.checkpointResultHash)) return;
+            journalWriter.execute(() -> {
+                try {
+                    journal.upsert(MutationRecoveryJournal.Direction.OUTBOUND, key.peerId(),
+                            state, transaction.request, result);
+                } catch (RuntimeException error) {
+                    synchronized (transaction) { transaction.checkpointState = null; }
+                    log("Failed to persist recovery transaction " + key + ": " + error.getMessage());
+                }
+            });
+            // These fields describe the latest queued checkpoint. Failed writes invalidate it.
             transaction.journaled = true;
-            transaction.persistedState = state;
-            transaction.persistedResultHash = resultHash;
-        } catch (RuntimeException error) {
-            log("Failed to persist recovery transaction " + key + ": " + error.getMessage());
+            transaction.checkpointState = state;
+            transaction.checkpointResultHash = resultHash;
         }
     }
 
-    private void persistInbound(TransactionKey key, InboundTransaction transaction,
-                                MutationResultMessage result) {
-        if (journal == null || inbound.get(key) != transaction) return;
-        String state = result != null ? "DECIDED" : "RUNNING";
-        String resultHash = result != null ? result.getResultHash() : null;
-        if (transaction.journaled && Objects.equals(state, transaction.persistedState)
-                && Objects.equals(resultHash, transaction.persistedResultHash)) {
-            return;
-        }
-        try {
-            journal.upsert(MutationRecoveryJournal.Direction.INBOUND, key.peerId(),
-                    state, transaction.request, result);
+    private void persistInbound(TransactionKey key, InboundTransaction transaction) {
+        if (journal == null) return;
+        synchronized (transaction) {
+            if (inbound.get(key) != transaction) return;
+            MutationResultMessage result = transaction.result.getNow(null);
+            String state = result != null ? "DECIDED" : "RUNNING";
+            String resultHash = result != null ? result.getResultHash() : null;
+            if (transaction.journaled && Objects.equals(state, transaction.checkpointState)
+                    && Objects.equals(resultHash, transaction.checkpointResultHash)) return;
+            journalWriter.execute(() -> {
+                try {
+                    journal.upsert(MutationRecoveryJournal.Direction.INBOUND, key.peerId(),
+                            state, transaction.request, result);
+                } catch (RuntimeException error) {
+                    synchronized (transaction) { transaction.checkpointState = null; }
+                    log("Failed to persist inbound recovery transaction " + key + ": " + error.getMessage());
+                }
+            });
             transaction.journaled = true;
-            transaction.persistedState = state;
-            transaction.persistedResultHash = resultHash;
-        } catch (RuntimeException error) {
-            log("Failed to persist inbound recovery transaction " + key + ": " + error.getMessage());
+            transaction.checkpointState = state;
+            transaction.checkpointResultHash = resultHash;
         }
     }
 
     private void deleteJournal(MutationRecoveryJournal.Direction direction, TransactionKey key) {
         if (journal == null) return;
-        try {
-            journal.delete(direction, key.peerId(), key.transactionId());
-        } catch (RuntimeException error) {
-            log("Failed to delete recovery transaction " + key + ": " + error.getMessage());
-        }
+        journalWriter.execute(() -> {
+            try { journal.delete(direction, key.peerId(), key.transactionId()); }
+            catch (RuntimeException error) {
+                log("Failed to delete recovery transaction " + key + ": " + error.getMessage());
+            }
+        });
     }
 
     @Override
     public void close() {
         draining = true;
         scheduler.shutdownNow();
+        scheduler.close();
+        journalWriter.close();
     }
 }

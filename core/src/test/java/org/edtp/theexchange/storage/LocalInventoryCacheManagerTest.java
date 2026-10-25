@@ -41,6 +41,10 @@ class LocalInventoryCacheManagerTest {
 
             manager.getOrLoad(second);
             manager.getOrLoad(first);
+            assertTrue(CompletableFuture.supplyAsync(() ->
+                    manager.put(first, 1, item(), 0, "independent-slot"))
+                    .get(2, TimeUnit.SECONDS).isSuccess(),
+                    "one slow mutation must not serialize other slots in the same warehouse");
             serializer.release();
 
             assertTrue(mutation.get(5, TimeUnit.SECONDS).isSuccess());

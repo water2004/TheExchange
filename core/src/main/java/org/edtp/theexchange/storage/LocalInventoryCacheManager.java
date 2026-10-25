@@ -6,10 +6,12 @@ import org.edtp.theexchange.api.ExchangeAPI;
 import org.edtp.theexchange.compat.ItemSerializer;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -36,7 +38,9 @@ public final class LocalInventoryCacheManager {
     private final LinkedHashMap<InventoryScope, LocalInventoryCache> caches =
             new LinkedHashMap<>(16, 0.75f, true);
     private final IdentityHashMap<LocalInventoryCache, Integer> activeMutations = new IdentityHashMap<>();
+    private final Map<InventoryScope, CompletableFuture<LocalInventoryCache>> loading = new HashMap<>();
     private volatile boolean closed;
+    private CompletableFuture<Void> closeCompletion;
 
     public LocalInventoryCacheManager(LocalItemStore store, ItemSerializer itemSerializer,
                                       ExchangeAPI.Logger logger, int capacity) {
@@ -48,6 +52,8 @@ public final class LocalInventoryCacheManager {
     }
 
     public LocalInventoryCache getOrLoad(InventoryScope scope) {
+        CompletableFuture<LocalInventoryCache> pending;
+        boolean loader = false;
         lock.lock();
         try {
             if (closed) {
@@ -57,10 +63,31 @@ public final class LocalInventoryCacheManager {
             if (cache != null) {
                 return cache;
             }
+            pending = loading.get(scope);
+            if (pending == null) {
+                pending = new CompletableFuture<>();
+                loading.put(scope, pending);
+                loader = true;
+            }
         } finally {
             lock.unlock();
         }
-        return load(scope);
+        if (loader) {
+            try {
+                LocalInventoryCache cache = load(scope);
+                pending.complete(cache);
+            } catch (Throwable error) {
+                pending.completeExceptionally(error);
+            } finally {
+                lock.lock();
+                try {
+                    loading.remove(scope, pending);
+                    evictIfNeededLocked();
+                }
+                finally { lock.unlock(); }
+            }
+        }
+        return pending.join();
     }
 
     public List<NeutralItem> snapshot(InventoryScope scope) {
@@ -121,27 +148,25 @@ public final class LocalInventoryCacheManager {
     }
 
     public void flushAll() {
-        List<Map.Entry<InventoryScope, LocalInventoryCache>> entries;
+        CompletableFuture<Void> completion;
         lock.lock();
         try {
-            closed = true;
-            entries = new ArrayList<>(caches.entrySet());
+            if (closeCompletion == null) {
+                closed = true;
+                flusher.shutdownNow();
+                // The final flush uses the same writer as ordinary writes and eviction.
+                // Callers drain mutations before closing; no disk I/O runs under the LRU lock.
+                List<Map.Entry<InventoryScope, LocalInventoryCache>> entries = new ArrayList<>(caches.entrySet());
+                closeCompletion = CompletableFuture.runAsync(() -> {
+                    for (var entry : entries) flushCache(entry.getKey(), entry.getValue());
+                }, writer);
+                writer.shutdown();
+            }
+            completion = closeCompletion;
         } finally {
             lock.unlock();
         }
-        flusher.shutdownNow();
-        writer.shutdown();
-        try {
-            if (!writer.awaitTermination(5, TimeUnit.SECONDS)) {
-                writer.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            writer.shutdownNow();
-        }
-        for (Map.Entry<InventoryScope, LocalInventoryCache> entry : entries) {
-            flushCache(entry.getKey(), entry.getValue());
-        }
+        completion.join();
     }
 
     private LocalInventoryCache load(InventoryScope scope) {
@@ -152,10 +177,7 @@ public final class LocalInventoryCacheManager {
         cache.markLoaded(items, ts);
         lock.lock();
         try {
-            LocalInventoryCache existing = caches.get(scope);
-            if (existing != null) {
-                return existing;
-            }
+            if (closed) throw new IllegalStateException("Local inventory cache is closed");
             caches.put(scope, cache);
             evictIfNeededLocked();
         } finally {
@@ -227,48 +249,48 @@ public final class LocalInventoryCacheManager {
     }
 
     private void evictIfNeededLocked() {
-        while (caches.size() > capacity) {
-            InventoryScope eldestScope = caches.keySet().iterator().next();
-            LocalInventoryCache eldest = caches.get(eldestScope);
-            if (eldest == null) {
-                caches.remove(eldestScope);
-                continue;
-            }
-            if (activeMutations.containsKey(eldest)) {
+        if (closed || caches.size() <= capacity) return;
+        var iterator = caches.entrySet().iterator();
+        while (caches.size() > capacity && iterator.hasNext()) {
+            var entry = iterator.next();
+            LocalInventoryCache cache = entry.getValue();
+            if (activeMutations.containsKey(cache) || loading.containsKey(entry.getKey())) return;
+            // Dirty entries stay authoritative and discoverable until the writer catches up.
+            // Capacity is a soft limit during pending writes, never a reason to block mutations.
+            if (cache.isDirty()) {
+                scheduleFlush(entry.getKey(), cache);
+                // Resume after this write (or active load/mutation) completes, rather than
+                // scanning all dirty warehouses on every operation under cache pressure.
                 return;
+            } else {
+                iterator.remove();
             }
-            // Keep the entry discoverable until its last snapshot has reached storage. This
-            // prevents another thread from loading a stale second cache for the same scope.
-            flushCache(eldestScope, eldest);
-            caches.remove(eldestScope, eldest);
         }
     }
 
     private void scheduleFlush(InventoryScope scope, LocalInventoryCache cache) {
-        if (closed) {
-            flushCache(scope, cache);
-            return;
-        }
+        if (closed) return;
         if (!cache.markFlushQueued()) {
             return;
         }
         try {
             writer.execute(() -> {
                 try {
-                    if (cache.isDirty()) {
-                        flushCache(scope, cache);
-                    }
+                    flushCache(scope, cache);
                 } finally {
                     cache.clearFlushQueued();
-                    if (!closed && cache.isDirty()) {
-                        scheduleFlush(scope, cache);
+                    lock.lock();
+                    try {
+                        if (!closed && cache.isDirty()) scheduleFlush(scope, cache);
+                        evictIfNeededLocked();
+                    } finally {
+                        lock.unlock();
                     }
                 }
             });
         } catch (RejectedExecutionException e) {
             cache.clearFlushQueued();
             if (closed) {
-                flushCache(scope, cache);
                 return;
             }
             throw e;
@@ -276,7 +298,7 @@ public final class LocalInventoryCacheManager {
     }
 
     private void flushCache(InventoryScope scope, LocalInventoryCache cache) {
-        if (cache == null) return;
+        if (cache == null || !cache.isDirty()) return;
         org.edtp.theexchange.model.AbstractSlotInventoryCache.FlushSnapshot snapshot = cache.snapshotForFlush();
         store.persistScopeSnapshot(scope, snapshot.slots(), snapshot.metadataAt(), snapshot.revision());
         cache.markClean(snapshot.revision());
